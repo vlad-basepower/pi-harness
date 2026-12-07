@@ -34,6 +34,7 @@ import {
 } from "../control-plane/restart-recovery.js";
 import { loadOrCreateNodeId, parseSessionAddress, type SessionMessageRecord } from "../control-plane/session-messages.js";
 import { buildRunActivitySummary } from "../control-plane/telemetry.js";
+import { findLocalWork } from "../control-plane/work-discovery.js";
 import { summarizeCost } from "../cost/ledger.js";
 import { GOAL_VERIFICATION_IDLE_NOTE } from "../director/goal-get.js";
 import { DirectorRuntime, StaleWakeEventError } from "../director/runtime.js";
@@ -59,6 +60,9 @@ import {
   type SessionControlReason,
   type SessionControlState,
   type SnapshotWorktreeEntry,
+  type WorkFindPage,
+  type WorkFindParams,
+  SPACE_ID,
 } from "../protocol/daemon-rpc.js";
 import { attachDaemonReader, writeDaemonMessage } from "../protocol/frames.js";
 import { buildGoalDetailDisplay, buildGoalsTableDisplay, reconcileGoalWithLiveRun, summarizeToolDisplay } from "../protocol/tool-display.js";
@@ -298,6 +302,7 @@ const PEER_ALLOWED_OPS: ReadonlySet<DaemonOp> = new Set<DaemonOp>([
   "project.remove",
   "project.browse",
   "sessions.list",
+  "work.find",
   "chat.create",
   "session.deliver_message",
   "session.list_messages",
@@ -481,14 +486,31 @@ export class HarnessDaemon {
     );
     this.director.setWakeHandler((chatSessionId, event) => {
       this.scheduleDirectorWakeup(chatSessionId, event);
+      if (event.kind === "thread.request" && event.phase === "created" && event.requestKind === "user_question"
+        && this.director.chats.trackedSessions().some(s => s.address === `local:${chatSessionId}`)) {
+        this.deliverLocalSessionMessage({
+          id: `space-question:${event.requestId}`, fromNode: this.nodeId, fromHost: "local", fromSessionId: chatSessionId,
+          toSessionId: SPACE_ID, expectReply: false,
+          body: `${event.requestId} on ${event.runId} needs the operator: ${event.body}\nCheck work_find for this request before asking; the operator can also answer in the Director chat.`,
+        });
+      }
     });
     this.director.setPeerBridge({
+      findWork: (input) => this.findWork(input),
+      listProjects: (host) => this.listFederatedProjects({ host }),
       listRemotes: () => this.listRemoteStatuses(),
       listSessions: async (host) =>
         (await this.listFederatedSessions(null, { includeRemotes: true, host })).filter((s) => s.kind === "chat"),
       createSession: (input) => this.createSessionOnHost(input),
       sendMessage: (input) => this.sendSessionMessage(input),
       readSession: (input) => this.readSessionOnHost(input),
+      stableAddress: (target) => {
+        const { host, sessionId } = parseSessionAddress(target);
+        if (this.isLocalHostTarget(host)) return `local:${this.resolveChatSessionId(sessionId)}`;
+        const nodeId = this.peers.findLink(host!)?.remoteIdentity?.nodeId ?? this.peers.getKnownNodeId(host!);
+        if (!nodeId && !host?.startsWith("node-")) throw new Error(`Unknown identity for ${host}`);
+        return `${nodeId ?? host}:${sessionId}`;
+      },
     });
     this.hotUpdate = new HotUpdateController({
       config: () => this.config.hotUpdate,
@@ -640,6 +662,13 @@ export class HarnessDaemon {
 
   /** A queued event the goal or run has since moved past, or one the Director caused itself. */
   private isStaleQueuedEvent(next: ChatControlEvent): boolean {
+    if (next.kind === "session.message_received" && next.fromHost === "local" && next.messageId.startsWith("space-question:")) {
+      const request = this.db.threads.getRequest(next.messageId.slice("space-question:".length));
+      if (request?.status !== "open" || !this.director.chats.trackedSessions().some(s => s.address === `local:${next.fromSessionId}`)) {
+        this.db.sessionMessages.markWakeStatus(next.messageId, "done");
+        return true;
+      }
+    }
     // Drop stale queued `goal.settled` snapshots whose run has since been resumed/reactivated
     // or whose goal has already reached a newer terminal/reviewing state.
     if (next.kind === "goal.settled") {
@@ -2321,6 +2350,39 @@ export class HarnessDaemon {
     return false;
   }
 
+  private async findWork(input: WorkFindParams, peerOrigin = false): Promise<WorkFindPage> {
+    for (const key of ["host", "project", "target", "query"] as const) {
+      if (input[key] !== undefined && typeof input[key] !== "string") throw new Error(`${key} must be a string`);
+    }
+    const target = input.target?.trim() ? parseSessionAddress(input.target) : null;
+    const requestedHost = input.host?.trim();
+    if (requestedHost && target?.host && requestedHost.toLowerCase() !== target.host.toLowerCase()) {
+      throw new Error("Conflicting host and target in work.find");
+    }
+    const host = requestedHost || target?.host || "local";
+    const params = { query: input.query, project: input.project, target: target?.sessionId, offset: input.offset };
+    if (this.isLocalHostTarget(host)) {
+      return findLocalWork(this.db, this.nodeId, params, {
+        chatBusy: id => this.director.isChatBusy(id),
+        verifying: id => Boolean(this.director.getActiveVerification(id)),
+        runs: new Set(this.orchestrator.liveRunIds()),
+      });
+    }
+    if (peerOrigin) throw new Error("Cross-host forwarding is not permitted over a peer link");
+    const link = this.peers.findLink(host);
+    const nodeId = link?.remoteIdentity?.nodeId ?? this.peers.getKnownNodeId(host) ?? null;
+    try {
+      if (!link) throw new Error(`Remote host "${host}" is not connected`);
+      const page = await link.request<WorkFindPage>("work.find", params, 5_000);
+      if (page.coverage?.status !== "searched") throw new Error(page.coverage?.error || "Incomplete peer response");
+      return { coverage: { host, nodeId, status: "searched" }, nextOffset: page.nextOffset,
+        matches: page.matches.map(m => ({ ...m, address: m.chatSessionId ? `${host}:${m.chatSessionId}` : null })) };
+    } catch (error) {
+      return { coverage: { host, nodeId, status: "error", error: error instanceof Error ? error.message : String(error) },
+        matches: [], nextOffset: null };
+    }
+  }
+
   private async listFederatedProjects(opts?: { includeRemotes?: boolean; host?: string }): Promise<Array<Record<string, unknown>>> {
     const requestedHost = opts?.host?.trim();
     if (requestedHost && !this.isLocalHostTarget(requestedHost)) {
@@ -2948,6 +3010,8 @@ export class HarnessDaemon {
         return this.db.projects.browseDirectory(typeof p.path === "string" ? p.path : undefined);
       case "sessions.list":
         return await this.listLocalSessions(null);
+      case "work.find":
+        return this.findWork(p, true);
       case "chat.create":
         return await this.createSessionOnHost({
           project: typeof p.projectId === "string" ? p.projectId : undefined,
@@ -3274,6 +3338,9 @@ export class HarnessDaemon {
         return { id, models };
       }
 
+      case "work.find":
+        return this.findWork(p);
+
       case "project.list":
         return await this.listFederatedProjects({
           includeRemotes: Boolean(p.includeRemotes),
@@ -3379,7 +3446,8 @@ export class HarnessDaemon {
                 : null;
 
         if (typeof p.chatSessionId === "string" && p.chatSessionId && !session) {
-          throw new Error(`Unknown chat session: ${p.chatSessionId}`);
+          if (p.chatSessionId !== SPACE_ID) throw new Error(`Unknown chat session: ${p.chatSessionId}`);
+          session = await this.director.openSpace();
         }
 
         let targetProject = explicitProject;
@@ -3399,7 +3467,7 @@ export class HarnessDaemon {
           session = opened.session;
           projectRegistered = opened.projectRegistered;
         }
-        const ensured = this.ensureChatProject(session);
+        const ensured = session.id === SPACE_ID ? { project: null, registered: false } : this.ensureChatProject(session);
         const boundProject = ensured.project;
         if (ensured.registered) projectRegistered = true;
         if (boundProject && session.projectId !== boundProject.id) {
@@ -4645,7 +4713,7 @@ export class HarnessDaemon {
         const expectedGeneration = p.expectedGeneration ?? (token ? Number(token[2]) : undefined);
         const name = String(p.name);
         const args = (p.args ?? {}) as Record<string, unknown>;
-        if (taskId.startsWith("chat-")) {
+        if (taskId === SPACE_ID || taskId.startsWith("chat-")) {
           return await this.director.executeDirectorMcpTool(taskId, name, args);
         }
         if (this.director.hasActiveReviewer(taskId)) {

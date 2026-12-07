@@ -21,7 +21,7 @@ import {
 import { loadOrCreateNodeId } from "./control-plane/session-messages.js";
 import type { GoalRecord } from "./goals/engine.js";
 import { qualifyRemoteCliHints } from "./protocol/chat-events.js";
-import type { InboxItem } from "./protocol/daemon-rpc.js";
+import { SPACE_ID, type InboxItem } from "./protocol/daemon-rpc.js";
 import { ensureLocalDaemon, stopLocalDaemon } from "./daemon/launch.js";
 import { runDaemonReloadCli, tryReloadForDaemonRestart } from "./daemon/hot-update.js";
 import type { RemoteHostStatus } from "./daemon/peer.js";
@@ -438,6 +438,7 @@ Usage:
   pi-harness project browse [path] [--host <name>]  Browse directories on local or remote host
   pi-harness attach [session-or-run-id]             Attach to & take input control of last active session (or specific chat-/run- ID)
   pi-harness sessions [--host <name>] [--json]      List local & connected remote Director Chat & run sessions
+  pi-harness space [--remote <alias|ssh://host>]    Open the persistent cross-project coordination chat
   pi-harness chat [--resume] [-p <project>] [--remote <alias|ssh://host>]
   pi-harness chat send <target> "<message>" [--from <chat-id>] [--no-reply]
                                                     Send a message to any local (chat-1) or remote (gpu-box:chat-4) chat
@@ -705,6 +706,11 @@ async function runInteractiveSessionLoop(
       } else if (action.targetId === "__project__" && action.projectId) {
         current = { kind: "chat", projectId: action.projectId, repoRoot: action.repoRoot };
       } else if (action.targetId === "__new__") {
+        if (current.kind === "chat" && current.chatSessionId === SPACE_ID) {
+          const project = await chooseRemoteProject(client, currentRemoteHost);
+          if (!project) continue;
+          current = project;
+        }
         const created = await client.request<{ session: { id: string; repoRoot: string; projectId?: string | null } }>("chat.create", {
           ...(current.kind === "chat" && current.projectId ? { projectId: current.projectId } : {}),
           ...(current.repoRoot ? { repoRoot: current.repoRoot } : {}),
@@ -945,14 +951,16 @@ async function main(): Promise<void> {
   // Zero-arg default on a TTY:
   //  - Local: show project picker (--resume opens deepest registered project containing cwd; -p/--repo open directly)
   //  - Remote SSH without --repo/--project: pick a remote project (never send local Mac cwd to remote host!)
-  if (!cmd || cmd === "chat") {
+  if (!cmd || cmd === "chat" || cmd === "space") {
     if (!process.stdout.isTTY) {
       printHelp();
       return;
     }
     const client = await connectClient(config.socketPath, remoteSpec.target, remoteSpec.bridgeCommand);
     let initial: ChatStart | PickerStart;
-    if (remoteSpec.target) {
+    if (cmd === "space") {
+      initial = { kind: "chat", chatSessionId: SPACE_ID };
+    } else if (remoteSpec.target) {
       initial = {
         kind: "chat",
         repoRoot: explicitRepoFlag ? repoRoot : projectFlag ? undefined : repoRoot,

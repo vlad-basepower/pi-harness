@@ -12,6 +12,7 @@ export interface CommandSpec {
 }
 
 export const COMMAND_SPECS: CommandSpec[] = [
+  { name: "space", usage: "/space", description: "Open the cross-project coordination chat", modes: ["chat", "run"] },
   { name: "projects", aliases: ["project", "proj"], usage: "/projects [name|add <path>|switch <name>]", description: "Manage, create, browse, or switch local & remote projects (Ctrl+P)", modes: ["chat", "run"] },
   { name: "remotes", aliases: ["remote", "hosts"], usage: "/remotes [add <name> <ssh> | connect <name>]", description: "Manage remote SSH peer hosts and switch active host", modes: ["chat", "run"] },
   { name: "send", usage: "/send <host:chat|chat-id> <message>", description: "Send a peer message to any local or remote session (wakes recipient)", modes: ["chat"] },

@@ -2,7 +2,16 @@
 
 This page describes who the agents in `pi-harness` are, what each decides for itself, and how work, questions, and user messages move between them. Configuration keys are in [configuration.md](configuration.md).
 
-## The three kinds of agent
+## Space
+
+There is one operator. Each daemon can host one Space chat, outside every project. Open it with `pi-harness space` or `/space`; its transcript and tracked sessions survive a reconnect or daemon restart. It uses the configured Tier 0 model route and can be changed with `/model`. A Space has no goal, filesystem, shell, or Code Mode tools.
+
+- `project_list` includes registered projects with no sessions. `work_find` searches sessions, goals, runs, tasks and open questions by text, project or Director address and returns an offset for the next page. Both default to the local host; use `remote_list` and specify a host to inspect a peer. A peer error is not an empty search. Reading does not wake sessions.
+- `session_read` opens a bounded transcript. `session_send` routes instructions to the owning Director and uses the existing durable session messaging and reply path. A delivery receipt does not mean the work finished. A Director report does not grant operator approval.
+- `session_create` needs a host-local registered project and a title. It creates and tracks a Director; send the assignment separately. `space_sessions` attaches, detaches or lists tracked sessions. Detaching leaves the underlying work alone. Remote tracked addresses use node IDs to distinguish identically named sessions on different machines.
+- New human questions from tracked local Directors notify the Space when Director wakeups are enabled. Remote Directors can send reports; tracking a peer is not a remote event subscription. Use `work_find` for current outstanding requests, and answer in the Space or directly in the owning Director chat. `Ctrl+G` in the Space shows the local daemon's work tree.
+
+## Project agents
 
 | Agent | Tier | Talks to | Workspace | Decides |
 | --- | --- | --- | --- | --- |
@@ -11,7 +20,7 @@ This page describes who the agents in `pi-harness` are, what each decides for it
 | **Worker thread** | 2 | Its lead, and its subagents | Its own git worktree, limited to its write scopes | How to deliver the slice its lead gave it |
 | **Subagent** | 3 | Its parent only | Its parent's worktree; `research`, `plan`, and `verify` are read-only, `execute` writes | How to finish its one assignment |
 
-The Director is the only agent the user talks to. A lead thread owns one goal and its outcome. Worker threads and subagents exist only when a lead (or a Worker) chooses to start them.
+The operator can talk directly to a session Director or ask the Space to route a request. A lead thread owns one goal and its outcome. Worker threads and subagents exist only when a lead (or a Worker) chooses to start them.
 
 Internal identifiers keep their earlier names: the lead thread is role `orchestrator` and task kind `orchestrator`, and tiers are stored as `1`, `2`, `3`.
 

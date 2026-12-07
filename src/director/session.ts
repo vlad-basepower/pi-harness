@@ -5,6 +5,7 @@ import type { Role } from "../advisories/types.js";
 import { codeModePromptSection, type CodeMode } from "../code-mode/index.js";
 import { friendlyIdCandidates, nextFriendlyId } from "../control-plane/ids.js";
 import { parseChatControlEvent, type ChatControlEvent } from "../protocol/chat-events.js";
+import { SPACE_ID } from "../protocol/daemon-rpc.js";
 import type { ToolDisplayPayload } from "../protocol/tool-display.js";
 import { toolFact, toolRef } from "../tool-descriptions/index.js";
 import type { StorageLayout } from "../storage/paths.js";
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS chat_turns (
   event_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chat_turns_session ON chat_turns(chat_session_id, seq);
+CREATE TABLE IF NOT EXISTS space_sessions (address TEXT PRIMARY KEY, title TEXT NOT NULL);
 `;
 
 export function buildDirectorSystemPrompt(
@@ -228,6 +230,7 @@ export class DirectorSessionStore {
   }
 
   createSession(input: {
+    space?: boolean;
     repoRoot: string;
     projectId?: string | null;
     profileId: string;
@@ -236,7 +239,7 @@ export class DirectorSessionStore {
     effort?: string | null;
   }): ChatSessionRecord {
     const canon = canonicalRepoPath(input.repoRoot);
-    const id = nextFriendlyId(this.db, "chat", "chat_sessions");
+    const id = input.space ? SPACE_ID : nextFriendlyId(this.db, "chat", "chat_sessions");
     const now = this.nextTimestamp();
     this.db
       .prepare(
@@ -260,6 +263,18 @@ export class DirectorSessionStore {
     this.db.prepare("UPDATE chat_sessions SET updated_at = ? WHERE id = ?").run(this.nextTimestamp(), id);
   }
 
+  trackSession(address: string, title: string): void {
+    this.db.prepare("INSERT OR REPLACE INTO space_sessions(address, title) VALUES (?, ?)").run(address, title);
+  }
+
+  untrackSession(address: string): void {
+    this.db.prepare("DELETE FROM space_sessions WHERE address = ?").run(address);
+  }
+
+  trackedSessions(): Array<{ address: string; title: string }> {
+    return this.db.query("SELECT address, title FROM space_sessions ORDER BY address").all() as Array<{ address: string; title: string }>;
+  }
+
   getProjectSession(projectId: string): ChatSessionRecord | null {
     const row = this.db
       .prepare("SELECT * FROM chat_sessions WHERE project_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1")
@@ -269,8 +284,8 @@ export class DirectorSessionStore {
 
   getWorkspaceSession(repoRoot: string): ChatSessionRecord | null {
     const row = this.db
-      .prepare("SELECT * FROM chat_sessions WHERE repo_root = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1")
-      .get(canonicalRepoPath(repoRoot)) as Record<string, unknown> | undefined;
+      .prepare("SELECT * FROM chat_sessions WHERE repo_root = ? AND id != ? ORDER BY updated_at DESC, rowid DESC LIMIT 1")
+      .get(canonicalRepoPath(repoRoot), SPACE_ID) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : null;
   }
 

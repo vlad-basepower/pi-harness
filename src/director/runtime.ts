@@ -129,6 +129,8 @@ import {
   type ChatSessionRecord,
   type ChatTurnRecord,
 } from "./session.js";
+import { SPACE_PROMPT, spaceExecutor } from "./space.js";
+import { SPACE_ID, type WorkFindPage, type WorkFindParams } from "../protocol/daemon-rpc.js";
 
 const READ_FILE_DEFAULT_PAGE_BYTES = 32 * 1024;
 // One page must fit a 16 MiB code_exec IPC frame even if JSON escaping expands every byte sixfold.
@@ -967,6 +969,9 @@ const DIRECTOR_TOOLS: ToolDefinition[] = [
 ];
 
 export interface DirectorPeerBridge {
+  findWork(input: WorkFindParams): Promise<WorkFindPage>;
+  listProjects(host?: string): Promise<unknown>;
+  stableAddress(target: string): string;
   listRemotes(): unknown[];
   listSessions(host?: string): Promise<unknown[]>;
   /** `localFallbackRepoRoot` is used only for a local session without a project; it is never sent to a peer. */
@@ -2043,6 +2048,16 @@ export class DirectorRuntime {
     return (await this.createChatDetailed(input)).session;
   }
 
+  async openSpace() {
+    const existing = this.chats.getSession(SPACE_ID);
+    if (existing) return existing;
+    const repoRoot = join(this.config.stateDir, "space");
+    mkdirSync(repoRoot, { recursive: true });
+    const selection = await this.resolveChatSelection({ repoRoot, title: "Space" });
+    // Another client may have opened the singleton while model routing was running.
+    return this.chats.getSession(SPACE_ID) ?? this.chats.createSession({ ...selection, space: true });
+  }
+
   /** createChat that also reports whether it registered the workspace as a new project (and noted it in the chat). */
   async createChatDetailed(input: ChatSelection): Promise<{ session: ChatSessionRecord; projectRegistered: boolean }> {
     const known = input.projectId ? this.db.projects.resolveProject(input.projectId) : this.db.projects.getByPath(input.repoRoot);
@@ -2216,6 +2231,7 @@ export class DirectorRuntime {
   }
 
   switchChatProject(chatSessionId: string, projectRef: string): { session: ChatSessionRecord; project: ReturnType<ControlPlaneDb["projects"]["resolveProject"]> } {
+    if (chatSessionId === SPACE_ID) throw new Error("The Space spans projects. Open a project's Director chat instead.");
     const session = this.chats.getSession(chatSessionId);
     if (!session) throw new Error(`Unknown chat session ${chatSessionId}`);
     const project = this.db.projects.resolveProject(projectRef);
@@ -6925,6 +6941,9 @@ export class DirectorRuntime {
     onToolEvent: RunnerCallbacks["onToolEvent"] | undefined,
     turn: DirectorTurnState,
   ) {
+    if (session.id === SPACE_ID) {
+      return spaceExecutor(this.peerBridge, this.chats, DIRECTOR_TOOLS, signal);
+    }
     const presentations = new Map<string, { toolName: string; build: () => ToolDisplayPayload }>();
     // project_switch takes effect for every later inner tool call, including later calls in the same script.
     const currentRepoRoot = () => this.chats.getSession(session.id)?.repoRoot ?? session.repoRoot;
@@ -7247,7 +7266,7 @@ export class DirectorRuntime {
           kind: "orchestrator",
           cwd: session.repoRoot,
           toolPolicy: "control_plane_only",
-          systemPrompt: buildDirectorSystemPrompt(
+          systemPrompt: session.id === SPACE_ID ? SPACE_PROMPT : buildDirectorSystemPrompt(
             mode,
             this.config.codeExec,
             resolvedExtraWriteRoots(this.config),

@@ -7,7 +7,7 @@ import { currentRelease } from "../daemon/release.js";
 import type { DaemonClient } from "../daemon/remote.js";
 import type { ChatSessionRecord, ChatTurnRecord } from "../director/session.js";
 import { qualifyRemoteCliHints } from "../protocol/chat-events.js";
-import type { DaemonEventFrame, SessionControlState } from "../protocol/daemon-rpc.js";
+import { SPACE_ID, type DaemonEventFrame, type SessionControlState } from "../protocol/daemon-rpc.js";
 import { classifyChatLine, type ClassifiedChatLine } from "./chat-lines.js";
 import { ChatQueueModel, type ChatQueueReason, formatQueueItemState } from "./chat-queue.js";
 import {
@@ -166,7 +166,7 @@ interface SharedShellContext {
 function createSharedShell(spec: SharedShellContext) {
   const theme = createTheme();
   const recentRefs = new RecentRefsRing(80);
-  const store = new WorkStore(spec.client, {
+  const store = new WorkStore(spec.client, spec.sessionId === SPACE_ID ? {} : {
     chatSessionId: spec.chatSessionId,
     repoRoot: spec.repoRoot,
     runId: spec.runId,
@@ -821,7 +821,12 @@ function createSharedShell(spec: SharedShellContext) {
         return true;
       case "sessions": {
         if (parsed.args) {
-          const targetId = parsed.args.trim();
+          const [first, remoteId] = parsed.args.trim().split(":");
+          const targetId = remoteId || first!;
+          if (remoteId && first !== "local") {
+            switchTo(targetId.startsWith("run-") ? "run" : "chat", targetId, { targetHost: first });
+            return true;
+          }
           if (targetId === spec.sessionId) {
             appendLiveReceipt({ tone: "info", tag: "sessions", text: `Already attached to ${targetId}` });
             session.tui.requestRender();
@@ -846,6 +851,9 @@ function createSharedShell(spec: SharedShellContext) {
       }
       case "new":
         switchTo("chat", "__new__", parsed.args ? { title: parsed.args } : undefined);
+        return true;
+      case "space":
+        if (spec.sessionId !== SPACE_ID) switchTo("chat", SPACE_ID);
         return true;
       case "settings":
         openSettings();
@@ -1856,7 +1864,7 @@ export async function runDirectorChatTui(opts: DirectorChatTuiOptions): Promise<
       name: activeProject?.name ?? null,
       repoRoot: chatSession.repoRoot,
     }),
-    onSwitchCurrentSessionProject: async (project) => {
+    onSwitchCurrentSessionProject: chatSession.id === SPACE_ID ? undefined : async (project) => {
       const res = await opts.client.request<{ session: ChatSessionRecord; project: ProjectRecord }>("chat.set_project", {
         chatSessionId: chatSession.id,
         projectId: project.id,
@@ -1938,7 +1946,9 @@ export async function runDirectorChatTui(opts: DirectorChatTuiOptions): Promise<
   shell.transcript.appendBanner(
     `${remotePrefix}pi-harness · ${chatSession.id}${activeProject ? ` · [${activeProject.name}]` : ""}`,
     modelBadge(),
-    `project: ${projectLabel}  ·  Ctrl+P Projects · /remotes · Ctrl+G Work · /help`,
+    chatSession.id === SPACE_ID
+      ? "Across projects · Ask who is working on what, or send a Director an assignment. · /sessions"
+      : `project: ${projectLabel}  ·  Ctrl+P Projects · /remotes · Ctrl+G Work · /help`,
   );
   if (opts.initialNotice) {
     shell.transcript.appendReceipt({ tone: opts.initialNotice.tone, tag: "host", text: opts.initialNotice.text });

@@ -2,6 +2,9 @@ import type { ReleaseTarget } from "../daemon/release.js";
 
 export const DAEMON_PROTOCOL_REV = 8;
 
+/** Reserved cross-project chat address. Ordinary session IDs are allocated as chat-N. */
+export const SPACE_ID = "space";
+
 export type DaemonLifecycle = "serving" | "draining" | "stopping";
 
 export interface DaemonReloadParams {
@@ -28,6 +31,39 @@ export interface ReloadStatus {
 }
 
 export type SessionAttachControl = "take" | "view";
+
+export interface WorkFindParams {
+  host?: string;
+  project?: string;
+  query?: string;
+  /** Bare Director id or host:Director id. */
+  target?: string;
+  offset?: number;
+}
+
+export interface WorkMatch {
+  kind: "chat" | "goal" | "run" | "task" | "user_question" | "user_request" | "escalation";
+  id: string;
+  title: string;
+  status: string;
+  activity: "idle" | "active" | "blocked" | "settled" | "paused" | "queued";
+  chatSessionId: string | null;
+  /** Owning Director address, never inferred from a shared working directory. */
+  address: string | null;
+  projectId: string | null;
+  projectName: string | null;
+  runId: string | null;
+  goalId: string | null;
+  taskId: string | null;
+  agent?: { tier: number; kind: string; profileId: string; model: string | null };
+  updatedAt: number;
+}
+
+export interface WorkFindPage {
+  coverage: { host: string; nodeId: string | null; status: "searched" | "error"; error?: string };
+  matches: WorkMatch[];
+  nextOffset: number | null;
+}
 
 export interface ChatOpenParams {
   chatSessionId?: string;
@@ -169,6 +205,7 @@ export type DaemonOp =
   | "tree.get"
   | "runs.trees"
   | "work.snapshot"
+  | "work.find"
   | "inbox.dismiss"
   | "inbox.restore"
   | "inbox.clear_stale"
